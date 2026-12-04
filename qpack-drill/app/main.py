@@ -43,6 +43,10 @@ class GateIn(BaseModel):
     held: bool
 
 
+class PrefixIn(BaseModel):
+    stream_id: int = Field(..., ge=0, le=2**32 - 1)
+
+
 def _get_session(sid: str) -> Session:
     with _sessions_lock:
         sess = _sessions.get(sid)
@@ -150,6 +154,18 @@ def run_session(sid: str) -> dict:
     sess = _get_session(sid)
     try:
         return sess.run_until_idle()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"{type(exc).__name__}: {exc}") from exc
+
+
+@app.post("/api/sessions/{sid}/prefix")
+def send_prefix(sid: str, body: PrefixIn) -> dict:
+    """On-demand prefix send: while the encoder gate stays held, deliver only
+    the shortest encoder-stream prefix that unblocks the selected blocked
+    download, and resume every stream the real pylsqpack decoder can finish."""
+    sess = _get_session(sid)
+    try:
+        return sess.send_prefix_for_stream(body.stream_id)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"{type(exc).__name__}: {exc}") from exc
 

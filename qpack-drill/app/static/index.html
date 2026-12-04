@@ -29,8 +29,9 @@
       </div>
       <div class="sample-strip" id="sampleStrip"></div>
       <p class="hint">
-        批次含 <b>4 条下载响应 D1–D4</b>（每条带相同的 10 个重复长头：制品 ID、SHA-256、签名存储 URI、链路追踪、副本集、缓存键）
-        和 <b>1 条清单响应 M</b>（仅 4 个短头，静态表即可解）。清单 JSON 本体由 FastAPI 真实提供：
+        批次含 <b>两组共 7 条下载响应</b>：A 组 A1–A4（相同 10 个重复长头：制品 ID、SHA-256、签名存储 URI、链路追踪、副本集、缓存键）与
+        B 组 B1–B3（另一组 7 个签名/透明日志长头，插入<b>独立的第二组动态表项</b>），外加 <b>1 条清单响应 M</b>（仅 4 个短头，静态表即可解）。
+        编码流闸门扣住时，两组表更新相邻排在<b>同一待发块</b>里。清单 JSON 本体由 FastAPI 真实提供：
         <a href="/api/manifest" target="_blank" rel="noopener">/api/manifest</a>。
       </p>
     </section>
@@ -84,6 +85,24 @@
           <div class="budget-title">编码端潜在阻塞流（按已收确认计算）</div>
           <div class="budget-meter"><div class="budget-fill" id="budgetFill"></div></div>
           <div class="budget-text" id="budgetText">尚无会话</div>
+        </div>
+      </div>
+      <div class="prefix-card" id="prefixCard">
+        <div class="prefix-head">
+          <span class="prefix-title">⚡ 编码流积压时按需续送（闸门保持扣住，只发最短前缀）</span>
+          <span class="prefix-hint">选一条仍在等表项的下载，仅送编码流队首到解开它所需的最短字节前缀，pylsqpack 在原连接上续解；其他已满足依赖的流一并续解。</span>
+        </div>
+        <div class="prefix-controls">
+          <select id="prefixSelect" class="prefix-select" aria-label="选择阻塞下载流"></select>
+          <button class="btn btn-accent" id="btnPrefix" disabled>只送前缀续解所选流</button>
+          <span class="prefix-note" id="prefixNote">建立会话并出现阻塞流后可用</span>
+        </div>
+        <div class="prefix-result" id="prefixResult">
+          <div class="pr-cell"><div class="k">本次送入解码器次数</div><div class="v" id="prCalls">0</div></div>
+          <div class="pr-cell"><div class="k">本次送入字节数</div><div class="v" id="prBytes">0 B</div></div>
+          <div class="pr-cell"><div class="k">编码流剩余字节</div><div class="v" id="prRemaining">0 B</div></div>
+          <div class="pr-cell wide"><div class="k">本次续解的流</div><div class="v" id="prResumed">—</div></div>
+          <div class="pr-cell wide"><div class="k">累计按需续送</div><div class="v" id="prTotals">0 次请求 / 0 次 feed / 0 B</div></div>
         </div>
       </div>
       <div class="narration" id="narration">选择上限后点击「开始新一轮」，或直接点「🎬 引导演示」观看完整剧本。</div>

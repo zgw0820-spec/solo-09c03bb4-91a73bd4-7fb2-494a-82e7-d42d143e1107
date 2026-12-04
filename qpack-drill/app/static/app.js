@@ -26,7 +26,7 @@ const PHASE_TEXT = {
 const LEVEL_TEXT = {
   info: "连接", enc: "编码流", decoder: "接收端", stream: "响应流",
   gate: "闸门", cap: "流控", feedback: "反馈", ack: "确认", block: "阻塞",
-  ok: "完成", error: "错误", verify: "核对",
+  ok: "完成", error: "错误", verify: "核对", prefix: "按需续送",
 };
 
 function esc(s) {
@@ -121,6 +121,44 @@ async function toggleGate(channel) {
   finally { busy = false; setButtonsBusy(false); }
 }
 
+async function sendPrefix() {
+  if (busy || !state) return;
+  const sid = Number($("#prefixSelect").value);
+  if (!Number.isInteger(sid)) {
+    setNarration("请先在下拉框选择一条仍在等待表项的下载流。");
+    return;
+  }
+  busy = true; setButtonsBusy(true);
+  try {
+    const body = await api(`/api/sessions/${state.id}/prefix`, {
+      method: "POST",
+      body: JSON.stringify({ stream_id: sid }),
+    });
+    state = body.session;
+    const pr = body.prefix_result;
+    render();
+    flashPrefixCells();
+    if (pr.reselect) {
+      setNarration("↩️ " + esc(pr.reason || "该流已不阻塞，请重选；本次未发送任何字节。"));
+    } else {
+      setNarration(
+        `⚡ 按需续送完成：仅送编码流队首 <b>${pr.fed_bytes}B</b> 最短前缀` +
+        `（${pr.decoder_calls} 次送入解码器），闸门仍扣住；实际续解 <b>[${(pr.resumed_ids || []).join("、") || "无"}]</b>` +
+        `，编码流剩余 <b>${pr.remaining_bytes}B</b>，已发前缀不会重发。`
+      );
+    }
+  } catch (e) { showError(e); }
+  finally { busy = false; setButtonsBusy(false); }
+}
+
+function flashPrefixCells() {
+  $$("#prefixResult .pr-cell").forEach((el) => {
+    el.classList.remove("flash");
+    void el.offsetWidth; // restart animation
+    el.classList.add("flash");
+  });
+}
+
 async function guidedDemo() {
   if (busy) return;
   busy = true; guidedStop = false; setButtonsBusy(true);
@@ -138,13 +176,28 @@ async function guidedDemo() {
       if (state.status === "settled" || state.status === "done") break;
     }
 
-    // Phase B: release whichever lane the script started detained.
+    // Phase B: demonstrate the on-demand prefix send while the encoder gate
+    // stays held, then release whichever lane the script started detained.
     if (!guidedStop && state.status !== "done") {
       const encHeld = state.gates.encoder.held;
       const fbHeld = state.gates.feedback.held;
       if (encHeld) {
-        setNarration("🔓 放行<b>编码流</b>：扣住的表更新指令按序送达接收端，pylsqpack 解除 D2/D3… 的 StreamBlocked，续解并回送 ACK。");
-        await sleep(1100);
+        const blocked = state.streams.filter((s) => s.phase === "blocked");
+        if (blocked.length) {
+          const pick = blocked[0];
+          setNarration(`⚡ 编码流闸门仍扣住：选择 <b>${esc(pick.sample_id)}</b>（stream ${pick.sid}）只送解开它所需的<b>最短字节前缀</b>，不发整个队列；pylsqpack 在原连接上续解，其他已满足依赖的流也会一并续解。`);
+          await sleep(1300);
+          const body = await api(`/api/sessions/${state.id}/prefix`, {
+            method: "POST", body: JSON.stringify({ stream_id: pick.sid }),
+          });
+          state = body.session;
+          render(); flashPrefixCells();
+          const pr = body.prefix_result;
+          setNarration(`⚡ 前缀已送：本次 ${pr.decoder_calls} 次送入解码器 / <b>${pr.fed_bytes}B</b>，续解 <b>[${(pr.resumed_ids || []).join("、")}]</b>，编码流还剩 <b>${pr.remaining_bytes}B</b>；闸门依旧扣住，已发前缀不会重发。`);
+          await sleep(1500);
+        }
+        setNarration("🔓 接着放行<b>编码流</b>：剩余表更新从上次偏移继续送达（不重发前缀），pylsqpack 解除其余 StreamBlocked，续解并回送 ACK。");
+        await sleep(1200);
         state = await api(`/api/sessions/${state.id}/gate`, {
           method: "POST", body: JSON.stringify({ channel: "encoder", held: false }),
         });
@@ -170,7 +223,7 @@ async function guidedDemo() {
       if (state.status === "done" || state.status === "settled") break;
     }
     if (state && state.status === "done") {
-      setNarration("✅ 本轮完成：5 条响应全部由 pylsqpack 解出且响应头逐一核对一致。可换上限后点「开始新一轮」，或在下方对比表查看同批样例在 0–4 上限下的实测差异。");
+      setNarration("✅ 本轮完成：8 条响应全部由 pylsqpack 解出且响应头逐一核对一致。可换上限后点「开始新一轮」，或在下方对比表查看同批样例在 0–4 上限下的实测差异。");
     }
   } catch (e) {
     showError(e);
@@ -187,6 +240,9 @@ function setButtonsBusy(b) {
   $("#btnStop").disabled = !b;
   $("#gateEncBtn").disabled = b || !state;
   $("#gateFbBtn").disabled = b || !state;
+  const blocked = state ? state.streams.some((s) => s.phase === "blocked") : false;
+  const encHeld = state ? state.gates.encoder.held : false;
+  $("#btnPrefix").disabled = b || !state || !blocked || !encHeld;
 }
 
 function showError(e) {
@@ -201,6 +257,7 @@ function render() {
   if (!state) return;
   renderMeta();
   renderGates();
+  renderPrefixPanel();
   renderBudget();
   renderLanes();
   renderStreams();
@@ -230,15 +287,49 @@ function renderGates() {
   fbBtn.className = "gate-btn " + (fb.held ? "release" : "hold");
 
   $("#gateEncQueue").innerHTML = enc.queue_chunks
-    ? `队列 ${enc.queue_chunks} 块 / ${enc.queue_bytes}B：` +
+    ? `队列 ${enc.queue_chunks} 块 / 剩余 ${enc.queue_bytes}B：` +
       state.chunks.filter((c) => c.channel === "encoder" && !c.delivered)
-        .map((c) => `<span class="qchip enc">${c.seq}# ${esc(c.label)} · ${c.bytes}B</span>`).join("")
-    : "队列空";
+        .map((c) => `<span class="qchip enc">${c.seq}# ${esc(c.label)} · 剩 ${c.remaining_bytes ?? c.bytes}/${c.bytes}B</span>`).join("")
+    : "队列空（已全部下发，含按需续送的前缀）";
   $("#gateFbQueue").innerHTML = fb.queue_chunks
     ? `队列 ${fb.queue_chunks} 块 / ${fb.queue_bytes}B：` +
       state.chunks.filter((c) => c.channel === "feedback" && !c.delivered)
         .map((c) => `<span class="qchip fb">${c.seq}# ACK stream ${c.origin_sid} · ${c.bytes}B</span>`).join("")
     : "队列空";
+}
+
+function renderPrefixPanel() {
+  const select = $("#prefixSelect");
+  const btn = $("#btnPrefix");
+  const note = $("#prefixNote");
+  if (!state) {
+    btn.disabled = true;
+    return;
+  }
+  const blocked = state.streams.filter((s) => s.phase === "blocked");
+  const encHeld = state.gates.encoder.held;
+  const previous = select.value;
+  select.innerHTML = blocked.length
+    ? blocked.map((s) => `<option value="${s.sid}">${esc(s.sample_id)} · stream ${s.sid} · ${esc(s.title)}（等待动态表项）</option>`).join("")
+    : `<option value="">（当前没有阻塞的下载流）</option>`;
+  if (previous && blocked.some((s) => String(s.sid) === previous)) select.value = previous;
+  btn.disabled = busy || !blocked.length || !encHeld;
+  note.textContent = !encHeld
+    ? "编码流闸门放行中，队列自动排空，按需续送不可用"
+    : blocked.length
+      ? `有 ${blocked.length} 条阻塞流可选，操作期间闸门保持扣住`
+      : "所有流均不阻塞，无需续送";
+
+  const last = state.prefix_ops && state.prefix_ops.length ? state.prefix_ops[state.prefix_ops.length - 1] : null;
+  $("#prCalls").textContent = last ? last.decoder_calls : 0;
+  $("#prBytes").textContent = `${last ? last.fed_bytes : 0} B`;
+  $("#prRemaining").textContent = `${state.gates.encoder.queue_bytes} B`;
+  $("#prResumed").textContent = last
+    ? (last.reselect ? "未续解（重选，0 字节）" : `[${(last.resumed_ids || []).join("、") || "无"}]`)
+    : "—";
+  const sum = state.prefix_summary || { requests: 0, decoder_feed_calls: 0, fed_bytes: 0 };
+  $("#prTotals").textContent =
+    `${sum.requests} 次请求 / ${sum.decoder_feed_calls} 次 feed_encoder / ${sum.fed_bytes} B`;
 }
 
 function renderBudget() {
@@ -252,9 +343,14 @@ function renderBudget() {
 
 function chunkChip(c, channel) {
   const pending = !c.delivered;
+  const sent = c.sent_bytes ?? 0;
+  const partial = channel === "enc" && sent > 0 && !c.delivered;
   const hexPreview = c.hex && c.hex.length <= 40 ? c.hex : (c.hex ? c.hex.slice(0, 40) + "…" : "");
+  const stateText = c.delivered ? " ✓已全部下发" : partial
+    ? ` 部分下发 ${sent}/${c.bytes}B（剩 ${c.remaining_bytes}B 留队）`
+    : "（未下发）";
   return `<span class="chunk-chip ${channel} ${pending ? "pending" : ""}" title="${esc(c.label)}">
-    #${c.seq} ${esc(c.label)} · ${c.bytes}B${pending ? "（未下发）" : " ✓已下发"}
+    #${c.seq} ${esc(c.label)} · ${c.bytes}B${stateText}
     <span class="chunk-hex">${esc(hexPreview)}</span>
   </span>`;
 }
@@ -379,9 +475,11 @@ function renderStats() {
       <div class="stat-cell"><div class="k">反馈字节</div><div class="v">${st.feedback_bytes}</div></div>
       <div class="stat-cell"><div class="k">编码流已下发</div><div class="v">${st.encoder_delivered_bytes}</div></div>
       <div class="stat-cell"><div class="k">反馈已送达</div><div class="v">${st.feedback_delivered_bytes}</div></div>
+      <div class="stat-cell"><div class="k">按需续送 feed 次数</div><div class="v">${st.prefix_feed_calls}</div></div>
+      <div class="stat-cell"><div class="k">按需续送字节 / 剩余</div><div class="v">${st.prefix_feed_bytes} / ${st.encoder_remaining_bytes}</div></div>
     </div>
     <div class="save-line">相对原始字段省 <b>${st.saved_field_bytes}B</b>；相对模拟 HTTP/1.x 头线省 <b>${st.saved_wire_bytes}B</b>。
-      表更新是连接级一次性成本：D2 付出 548B 后，D3/D4 的重复长头各只需 12B 引用块。</div>`;
+      表更新是连接级一次性成本：A2、B2 付出插入字节后，同组后续重复长头只需个位数字节的引用块。</div>`;
 }
 
 function renderLog() {
@@ -403,11 +501,11 @@ function updateNarration() {
   const waitcap = state.cap_deferred_ids;
   const decoded = state.decode_order_ids;
   if (state.status === "done") {
-    setNarration(`✅ 本轮完成：解码顺序 <b>[${decoded.join(" → ")}]</b>（发送顺序 D1→D2→D3→D4→M）；全部响应头核对一致。` +
+    setNarration(`✅ 本轮完成：解码顺序 <b>[${decoded.join(" → ")}]</b>（发送顺序 A1→A2→A3→A4→B1→B2→B3→M）；全部响应头核对一致。` +
       (blocked.length ? ` 曾阻塞流：${blocked.join(", ")}。` : "") +
       (waitcap.length ? ` 曾被上限排队：${waitcap.join(", ")}。` : ""));
   } else if (blocked.length) {
-    setNarration(`⏸ <b>${blocked.join("、")}</b> 的头块已到接收端，但引用的动态表项还在被扣住的编码流里 → pylsqpack 抛 StreamBlocked，这些流等待；清单 M 与 D1 这类自包含块照常解码。点「放行编码流」观察接续。`);
+    setNarration(`⏸ <b>${blocked.join("、")}</b> 的头块已到接收端，但引用的动态表项还在被扣住的编码流里 → pylsqpack 抛 StreamBlocked，这些流等待；清单 M 与 A1/B1 这类自包含块照常解码。可在下方「按需续送」选一条阻塞流只发最短前缀，或点「放行编码流」观察整条接续。`);
   } else if (waitcap.length && state.gates.feedback.held) {
     setNarration(`⏸ 接收端其实已解出预算内的下载流，但<b>解码反馈被扣住</b>，编码端只按已收到的 ACK 计数：潜在阻塞 ${state.potential_blocked}/${state.cap}，<b>${waitcap.join("、")}</b> 在编码端等名额。放行反馈即可续跑。`);
   } else if (waitcap.length) {
@@ -484,6 +582,7 @@ $("#btnGuided").addEventListener("click", guidedDemo);
 $("#btnStop").addEventListener("click", () => { guidedStop = true; });
 $("#gateEncBtn").addEventListener("click", () => toggleGate("encoder"));
 $("#gateFbBtn").addEventListener("click", () => toggleGate("feedback"));
+$("#btnPrefix").addEventListener("click", sendPrefix);
 $("#btnClearLog").addEventListener("click", () => { logClearedAfter = state ? state.events.length : 0; renderLog(); });
 $("#btnReloadCompare").addEventListener("click", loadCompare);
 $("#compareScript").addEventListener("click", (e) => {

@@ -56,6 +56,14 @@ class Chunk:
     parse: list[dict[str, Any]]
     delivered: bool = False
     delivery_tick: int | None = None
+    # Encoder-stream chunks may leave the gate in slices: ``sent_bytes`` is the
+    # prefix of ``data`` already handed to the decoder.  The remaining suffix
+    # stays queued and a later send continues from this offset (no resend).
+    sent_bytes: int = 0
+
+    @property
+    def remaining_bytes(self) -> int:
+        return len(self.data) - self.sent_bytes
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,6 +72,8 @@ class Chunk:
             "seq": self.seq,
             "label": self.label,
             "bytes": len(self.data),
+            "sent_bytes": self.sent_bytes,
+            "remaining_bytes": self.remaining_bytes,
             "hex": self.data.hex(),
             "origin_sid": self.origin_sid,
             "delivered": self.delivered,
@@ -181,6 +191,14 @@ class Session:
         self.max_potential = 0
         self.receiver_block_events = 0
 
+        # On-demand prefix delivery (encoder gate held, operator picks a
+        # blocked download): counters across the whole session, plus the
+        # detailed result of every request (including no-op reselects).
+        self.prefix_ops: list[dict[str, Any]] = []
+        self.prefix_calls_total = 0       # decoder.feed_encoder calls made by prefix sends
+        self.prefix_bytes_total = 0       # encoder bytes actually fed by prefix sends
+        self._prefix_op_ids = itertools.count(1)
+
         self._chunk_ids = itertools.count(1)
         self._enc_seq = 0
         self._fb_seq = 0
@@ -283,11 +301,11 @@ class Session:
                 changed = self.enc_gate_held != held
                 self.enc_gate_held = held
                 if changed:
-                    queued = sum(len(c.data) for c in self.enc_queue)
+                    queued = sum(c.remaining_bytes for c in self.enc_queue)
                     self._add_event(
                         "gate",
                         f"编码流闸门 → {'扣住' if held else '放行'}；"
-                        f"队列中尚有 {len(self.enc_queue)} 个块 / {queued}B",
+                        f"队列中尚有 {len(self.enc_queue)} 个块 / {queued}B（按未发剩余字节计）",
                         level="gate",
                     )
                 if not held:
@@ -310,34 +328,62 @@ class Session:
             self.last_action = "gate"
             return self.snapshot()
 
-    def _pump_encoder(self) -> None:
-        """Deliver queued encoder-stream bytes to the real decoder and resume
-        every stream pylsqpack reports as unblocked."""
-        while self.enc_queue and not self.enc_gate_held:
-            ch = self.enc_queue.pop(0)
+    def _deliver_encoder_bytes(self, ch: Chunk, payload: bytes, reason: str) -> list[int]:
+        """Hand one byte slice of an encoder-stream chunk to the real decoder.
+
+        ``payload`` must be the next contiguous slice after ``ch.sent_bytes``;
+        ls-qpack buffers partial instructions internally, so slices are free to
+        end in the middle of an instruction.  Returns the stream ids the
+        decoder reports as unblocked by this slice.
+        """
+        if not payload:
+            return []
+        assert ch.sent_bytes + len(payload) <= len(ch.data)
+        ch.sent_bytes += len(payload)
+        if ch.sent_bytes == len(ch.data):
             ch.delivered = True
             ch.delivery_tick = self.tick
+        self._add_event(
+            "encoder",
+            f"编码流{reason}下发 #{ch.seq}「{ch.label}」{len(payload)}B"
+            f"（块内偏移 {ch.sent_bytes - len(payload)}..{ch.sent_bytes}/{len(ch.data)}，"
+            f"{payload.hex()[:56]}{'…' if len(payload) > 28 else ''}）",
+            level="enc",
+            chunk_id=ch.id,
+        )
+        try:
+            unblocked = self.decoder.feed_encoder(payload)
+        except pylsqpack.EncoderStreamError as exc:
+            self._add_event("encoder", f"编码流被 pylsqpack 拒绝：{exc}", level="error")
+            raise
+        if unblocked:
             self._add_event(
-                "encoder",
-                f"编码流下发 #{ch.seq}「{ch.label}」{len(ch.data)}B"
-                f"（{ch.data.hex()[:56]}{'…' if len(ch.data) > 28 else ''}）",
-                level="enc",
-                chunk_id=ch.id,
+                "decoder",
+                f"编码流处理完成，pylsqpack 报告解除阻塞的流：{unblocked}",
+                level="ok",
+                unblocked=list(unblocked),
             )
-            try:
-                unblocked = self.decoder.feed_encoder(ch.data)
-            except pylsqpack.EncoderStreamError as exc:
-                self._add_event("encoder", f"编码流被 pylsqpack 拒绝：{exc}", level="error")
-                raise
-            if unblocked:
-                self._add_event(
-                    "decoder",
-                    f"编码流处理完成，pylsqpack 报告解除阻塞的流：{unblocked}",
-                    level="ok",
-                    unblocked=list(unblocked),
-                )
-            for sid in unblocked:
-                self._resume_stream(sid)
+        for sid in unblocked:
+            self._resume_stream(sid)
+        return list(unblocked)
+
+    def _pump_encoder(self) -> None:
+        """Deliver queued encoder-stream bytes to the real decoder and resume
+        every stream pylsqpack reports as unblocked.
+
+        Chunks that previously left the gate as an on-demand prefix keep their
+        unsent suffix queued; the pump continues from that offset and never
+        re-sends the delivered prefix.
+        """
+        while self.enc_queue and not self.enc_gate_held:
+            ch = self.enc_queue[0]
+            payload = ch.data[ch.sent_bytes:]
+            self._deliver_encoder_bytes(ch, payload, reason="放行")
+            if ch.remaining_bytes == 0:
+                self.enc_queue.pop(0)
+            else:
+                # A zero-byte feed should never happen; guard against a hot loop.
+                break
         # Resumed decodes may have produced feedback; drain it if the gate open.
         if not self.fb_gate_held and self.fb_queue:
             self._pump_feedback()
@@ -391,6 +437,238 @@ class Session:
                         f"编码端收到 Stream Cancellation stream {ins['stream_id']}",
                         level="warn",
                     )
+
+    # -------------------------------------------------- on-demand prefix send
+    def _pending_encoder_view(self) -> dict[str, Any]:
+        """The encoder-stream bytes still behind the held gate, as one
+        contiguous pending block spanning the queued chunks."""
+        segments: list[dict[str, Any]] = []
+        data = bytearray()
+        insert_boundaries: list[int] = []  # global offsets ending an insert
+        for ch in self.enc_queue:
+            start = len(data)
+            payload = ch.data[ch.sent_bytes:]
+            data.extend(payload)
+            segments.append(
+                {
+                    "chunk_id": ch.id,
+                    "seq": ch.seq,
+                    "label": ch.label,
+                    "origin_sid": ch.origin_sid,
+                    "start": start,
+                    "end": len(data),
+                    "bytes": len(payload),
+                }
+            )
+            # Only whole, still-unsent instructions have parse metadata; the
+            # first queued chunk can be a suffix whose earlier instructions
+            # already left as a prefix, in which case its parse list no longer
+            # aligns and we simply skip boundary collection inside it.
+            if ch.sent_bytes == 0:
+                offset = start
+                for ins in ch.parse:
+                    offset += ins.get("bytes", 0)
+                    if ins["kind"] != "set_dynamic_table_capacity":
+                        insert_boundaries.append(offset)
+        return {
+            "data": bytes(data),
+            "segments": segments,
+            "insert_boundaries": insert_boundaries,
+        }
+
+    def _oracle_minimal_prefix(self, sid: int, pending: bytes) -> int:
+        """Replay the whole connection on throwaway decoders and measure the
+        shortest encoder-stream prefix (from the current gate position) that
+        lets the selected blocked stream finish via ``resume_header``.
+
+        The probe only *reads* session state: the production decoder/encoder
+        pair is never touched, so an on-demand request cannot corrupt the run.
+        Candidate cuts are instruction boundaries -- ls-qpack buffers partial
+        instructions, so a cut inside one cannot unblock anything anyway.
+
+        A suffix chunk whose first instructions already left in an earlier
+        prefix has no parse metadata for its remaining bytes; in that case the
+        boundary list can only cover later chunks.  A full-pending replay
+        baseline therefore guards the result: if the target cannot be resumed
+        at the last known boundary, the whole pending block is the answer.
+        """
+        boundaries = self._pending_encoder_view()["insert_boundaries"]
+        candidates = sorted({b for b in boundaries if 0 < b <= len(pending)})
+        if not candidates or candidates[-1] != len(pending):
+            candidates.append(len(pending))
+
+        def replay(cut: int) -> bool:
+            scout = pylsqpack.Decoder(self.table_capacity, max(self.cap, 1))
+            for ch in self.chunks:
+                if ch.channel == "encoder" and ch.sent_bytes:
+                    scout.feed_encoder(ch.data[: ch.sent_bytes])
+            for rt_sid in self.order:
+                rt = self.streams[rt_sid]
+                if rt.send_order is not None and rt.block:
+                    try:
+                        scout.feed_header(rt_sid, rt.block)
+                    except pylsqpack.StreamBlocked:
+                        pass
+            if cut:
+                scout.feed_encoder(pending[:cut])
+            try:
+                scout.resume_header(sid)
+                return True
+            except pylsqpack.StreamBlocked:
+                return False
+
+        if not replay(len(pending)):
+            # Even every detained byte cannot unblock this stream.
+            return -1
+        for cut in candidates:
+            if replay(cut):
+                return cut
+        return len(pending)
+
+    def send_prefix_for_stream(self, sid: int) -> dict[str, Any]:
+        """Operator override while the encoder gate stays held: send only the
+        shortest byte prefix of the pending encoder block that unblocks the
+        selected (still blocked) download, then resume every stream the real
+        pylsqpack decoder reports unblocked.
+
+        Streams whose dependencies are already satisfied resume as usual; the
+        feedback gate is untouched, so detained acknowledgments cannot release
+        controller budget early.  Returns a structured result describing what
+        actually happened (including no-op reselects).
+        """
+        with self.lock:
+            self.tick += 1
+            op_id = next(self._prefix_op_ids)
+            result: dict[str, Any] = {
+                "op_id": op_id,
+                "requested_sid": sid,
+                "requested_id": self.streams[sid].sample.id if sid in self.streams else None,
+                "reselect": False,
+                "sent": False,
+                "fed_bytes": 0,
+                "decoder_calls": 0,
+                "remaining_bytes": 0,
+                "resumed_sids": [],
+                "resumed_ids": [],
+                "reason": "",
+            }
+            if sid not in self.streams:
+                result["reselect"] = True
+                result["reason"] = f"stream {sid} 不在本批次中，请重选"
+                self._record_prefix_op(result, level="warn")
+                self.last_action = "prefix_reselect"
+                return self._prefix_response(result)
+
+            rt = self.streams[sid]
+            if rt.phase != BLOCKED:
+                result["reselect"] = True
+                result["reason"] = (
+                    f"{rt.sample.id}（stream {sid}）当前状态为 {rt.phase}，"
+                    "已不在等待表项，未发送任何字节；请改选仍在阻塞的下载流"
+                )
+                self._add_event("prefix", result["reason"], level="warn", sid=sid)
+                self._record_prefix_op(result, level="warn")
+                self.last_action = "prefix_reselect"
+                return self._prefix_response(result)
+
+            if not self.enc_gate_held:
+                result["reselect"] = True
+                result["reason"] = "编码流闸门处于放行状态，队列会自动排空，无需按需续送"
+                self._add_event("prefix", result["reason"], level="warn", sid=sid)
+                self._record_prefix_op(result, level="warn")
+                self.last_action = "prefix_reselect"
+                return self._prefix_response(result)
+
+            view = self._pending_encoder_view()
+            pending = view["data"]
+            result["remaining_bytes"] = len(pending)
+            if not pending:
+                result["reselect"] = True
+                result["reason"] = (
+                    f"{rt.sample.id} 虽处于阻塞态，但编码流队列已无待发字节，无法构造续送前缀"
+                )
+                self._add_event("prefix", result["reason"], level="error", sid=sid)
+                self._record_prefix_op(result, level="error")
+                self.last_action = "prefix_reselect"
+                return self._prefix_response(result)
+
+            cut = self._oracle_minimal_prefix(sid, pending)
+            if cut <= 0:
+                result["reselect"] = True
+                result["reason"] = (
+                    f"即使下发编码流全部 {len(pending)}B 也无法解开 {rt.sample.id}，"
+                    "请重选或检查队列"
+                )
+                self._add_event("prefix", result["reason"], level="error", sid=sid)
+                self._record_prefix_op(result, level="error")
+                self.last_action = "prefix_reselect"
+                return self._prefix_response(result)
+
+            # Deliver exactly ``cut`` contiguous bytes across queued chunks.
+            # The gate stays held: we never invoke the regular pump here.
+            target_cut = cut
+            sent_total = 0
+            calls = 0
+            resumed: list[int] = []
+            for ch in list(self.enc_queue):
+                if sent_total >= target_cut:
+                    break
+                avail = ch.remaining_bytes
+                take = min(avail, target_cut - sent_total)
+                payload = ch.data[ch.sent_bytes : ch.sent_bytes + take]
+                unblocked = self._deliver_encoder_bytes(
+                    ch, payload, reason=f"按需续送（目标 {rt.sample.id}）"
+                )
+                calls += 1
+                sent_total += take
+                resumed.extend(u for u in unblocked if u not in resumed)
+                if ch.remaining_bytes == 0:
+                    self.enc_queue.remove(ch)
+
+            self.prefix_bytes_total += sent_total
+            self.prefix_calls_total += calls
+            result.update(
+                sent=True,
+                fed_bytes=sent_total,
+                decoder_calls=calls,
+                resumed_sids=resumed,
+                resumed_ids=[self.streams[x].sample.id for x in resumed],
+                remaining_bytes=sum(c.remaining_bytes for c in self.enc_queue),
+                reason=(
+                    f"已在不松开编码流闸门的前提下续送 {sent_total}B 最短前缀"
+                    f"（待发块共 {len(pending)}B），pylsqpack 续解 {len(resumed)} 条流"
+                ),
+            )
+            self._add_event(
+                "prefix",
+                f"按需续送 {rt.sample.id}（stream {sid}）：仅送入编码流队首 "
+                f"{sent_total}/{len(pending)}B（{calls} 次 feed_encoder），"
+                f"闸门保持扣住；实际续解流 {result['resumed_ids'] or '无'}，"
+                f"剩余 {result['remaining_bytes']}B 留队，前缀不重发",
+                level="prefix",
+                sid=sid,
+                fed_bytes=sent_total,
+                remaining_bytes=result["remaining_bytes"],
+                resumed=result["resumed_ids"],
+            )
+            self._record_prefix_op(result, level="prefix")
+            self.last_action = "prefix_sent"
+            self._record_potential()
+            return self._prefix_response(result)
+
+    def _record_prefix_op(self, result: dict[str, Any], level: str) -> None:
+        snap = {
+            **result,
+            "tick": self.tick,
+            "gate_encoder_held": self.enc_gate_held,
+            "gate_feedback_held": self.fb_gate_held,
+            "potential_blocked": self.potential_blocked,
+            "level": level,
+        }
+        self.prefix_ops.append(snap)
+
+    def _prefix_response(self, result: dict[str, Any]) -> dict[str, Any]:
+        return {"prefix_result": result, "session": self.snapshot()}
 
     # ------------------------------------------------------------- codec path
     def _classify_dynamic(self, block: bytes) -> bool:
@@ -704,11 +982,14 @@ class Session:
             "saving_pct_vs_field": round(100 * (raw_field - qpack_total) / raw_field, 1),
             "saving_pct_vs_wire": round(100 * (raw_wire - qpack_total) / raw_wire, 1),
             "encoder_delivered_bytes": sum(
-                len(c.data) for c in self.chunks if c.channel == "encoder" and c.delivered
+                c.sent_bytes for c in self.chunks if c.channel == "encoder"
             ),
             "feedback_delivered_bytes": sum(
                 len(c.data) for c in self.chunks if c.channel == "feedback" and c.delivered
             ),
+            "prefix_feed_calls": self.prefix_calls_total,
+            "prefix_feed_bytes": self.prefix_bytes_total,
+            "encoder_remaining_bytes": sum(c.remaining_bytes for c in self.enc_queue),
         }
 
     def status(self) -> str:
@@ -722,7 +1003,7 @@ class Session:
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
-            enc_q_bytes = sum(len(c.data) for c in self.enc_queue)
+            enc_q_bytes = sum(c.remaining_bytes for c in self.enc_queue)
             fb_q_bytes = sum(len(c.data) for c in self.fb_queue)
             return {
                 "id": self.id,
@@ -754,6 +1035,17 @@ class Session:
                 "order": list(self.order),
                 "chunks": [c.to_dict() for c in self.chunks],
                 "events": list(self.events),
+                "prefix_ops": list(self.prefix_ops),
+                "prefix_summary": {
+                    "requests": len(self.prefix_ops),
+                    "sent_requests": sum(1 for op in self.prefix_ops if op["sent"]),
+                    "reselect_requests": sum(1 for op in self.prefix_ops if op["reselect"]),
+                    "decoder_feed_calls": self.prefix_calls_total,
+                    "fed_bytes": self.prefix_bytes_total,
+                    "remaining_encoder_bytes": sum(
+                        c.remaining_bytes for c in self.enc_queue
+                    ),
+                },
                 "stats": self._stats(),
                 "all_verified": all(
                     rt.verified is True for rt in self.streams.values() if rt.phase == DECODED
